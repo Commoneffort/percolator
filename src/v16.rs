@@ -5367,6 +5367,13 @@ impl V16Config {
             || self.max_bankrupt_close_lifetime_slots == 0
             || self.asset_activation_cooldown_slots == 0
             || self.public_b_chunk_atoms == 0
+            // A chunk is a number of collateral atoms, so no useful chunk exceeds the
+            // largest vault. The bound also keeps `(chunk + 1) * SOCIAL_LOSS_DEN` inside
+            // u128: from 340282366920938463 atoms on, every B-settlement step of an
+            // account with a loss weight fails with ArithmeticOverflow (the condition is
+            // exact, proved for kernel_b_settlement_chunk), so a market admitted with
+            // such a chunk would freeze every position on a side after a social loss.
+            || self.public_b_chunk_atoms > MAX_VAULT_TVL
             || self.max_recovery_fallback_deviation_bps > MAX_RECOVERY_FALLBACK_DEVIATION_BPS
             || self.backing_fee_kink_util_bps == 0
             || self.backing_fee_kink_util_bps >= MAX_BACKING_FEE_UTIL_BPS
@@ -16860,6 +16867,10 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         };
         for &(asset_index, target) in targets {
             let mut asset = self.asset_state(asset_index)?;
+            if asset.raw_oracle_target_price != target {
+                // Upstream 7107613: a new target starts a new trajectory (INV-045).
+                asset.fund_px_last = asset.effective_price;
+            }
             asset.raw_oracle_target_price = target;
             self.set_asset_state(asset_index, asset)?;
         }
@@ -23557,6 +23568,8 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
     /// value-neutral: it requires every live amount to be zero, moves no tokens, selects no
     /// recipient, and only rewrites the two domains' audit counters to their empty shape. The
     /// wrapper gates it on the asset's backing authority, whose provider history it clears.
+    /// A bucket of the asset that lapsed with nothing in it is rewritten to the empty bucket
+    /// on the way, as retirement does.
     pub fn canonicalize_spent_backing_history_not_atomic(
         &mut self,
         asset_index: usize,
@@ -23573,6 +23586,18 @@ impl<'a, T> MarketGroupV16ViewMut<'a, T> {
         for side in [SideV16::Long, SideV16::Short] {
             let domain = self.insurance_domain_index(asset_index, side)?;
             let bucket = self.backing_bucket_for_domain(domain)?;
+            // A bucket that lapsed with nothing in it differs from the empty bucket only in
+            // its status and expiry slot, and the emptiness check at the end accepts only the
+            // empty one. Retirement rewrites such a bucket, but retirement is refused while
+            // the other domain still has the history this transition clears, so without this
+            // an asset with one lapsed, unused bucket and one matched history could be
+            // neither cleared, retired nor restarted until its backing authority deposited an
+            // atom into the lapsed domain and took it out again.
+            let normalized = V16Core::kernel_retirement_backing_normalization(bucket);
+            if normalized != bucket {
+                self.set_backing_bucket_for_domain(domain, normalized)?;
+            }
+            let bucket = normalized;
             let source = self.source_credit_for_domain_shape(domain)?;
             if bucket.consumed_liened_backing_num == 0 && source.provider_receivable_num == 0 {
                 continue;
